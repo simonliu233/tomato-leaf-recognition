@@ -1,0 +1,9 @@
+# Install CUDA-enabled torch/torchvision together using the official PyTorch selector.
+# The current local GPU environment has torch 2.14.1+cu130 / torchvision 0.29.1+cu130.
+torch>=2.7
+torchvision>=0.22
+numpy>=1.26
+pandas>=2.2
+scikit-learn>=1.4
+matplotlib>=3.8
+Pillow>=10.4
