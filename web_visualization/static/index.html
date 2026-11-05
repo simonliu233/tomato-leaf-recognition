@@ -32,13 +32,6 @@
         <div class="intro-stamp" aria-hidden="true"><svg viewBox="0 0 160 160" fill="none"><circle cx="80" cy="80" r="73" stroke="currentColor" stroke-dasharray="2 5"/><path d="M115 39C61 29 34 60 51 105c43 19 73-9 64-66Z" stroke="currentColor" stroke-width="1.5"/><path d="m42 120 56-62M64 94l-2-27m2 27 29 1M82 74V54m0 20 23 1" stroke="currentColor" stroke-width="1.5"/><circle cx="42" cy="120" r="3" fill="currentColor"/></svg><span>GROWING WITH DATA</span></div>
       </section>
 
-      <section class="metrics" aria-label="當前權重的驗證集指標">
-        <div class="metric"><div><span class="metric-label">模型架構</span><strong id="architecture">—</strong></div><span class="metric-note" id="class-count">讀取中</span></div>
-        <div class="metric"><div><span class="metric-label">Validation macro-F1</span><strong id="metric-f1">—</strong></div><span class="metric-note">驗證集分類表現</span></div>
-        <div class="metric"><div><span class="metric-label">Validation macro-recall</span><strong id="metric-recall">—</strong></div><span class="metric-note" id="recall-note">各類別召回率平均</span></div>
-        <div class="metric"><div><span class="metric-label">F1 + recall 綜合分數</span><strong id="metric-combined">—</strong></div><span class="metric-note" id="combined-note">兩項各佔 50%</span></div>
-      </section>
-
       <div class="analysis-grid">
         <section class="panel upload-panel" aria-labelledby="upload-title">
           <div class="panel-header"><h2 id="upload-title"><span class="step">01</span> 上傳葉片照片</h2><button id="clear" class="text-button" hidden>清除圖片 ×</button></div>
@@ -70,7 +63,7 @@
 
       <section id="model-info" class="model-section">
         <div class="section-heading"><div><p class="eyebrow">BEHIND THE PREDICTION</p><h2>理解這一次預測</h2></div><span class="outline-tag">真實權重 · 即時推論</span></div>
-        <div class="info-grid"><article><span class="info-number">01 / INPUT</span><h3>先確認，再分類</h3><p>獨立輸入檢查會先篩選番茄葉片；未通過時會提示重新上傳，不會產生病害結果。此檢查仍可能誤拒或誤放行。</p></article><article><span class="info-number">02 / MODEL</span><h3>沿用訓練時的處理方式</h3><p id="model-description">依據權重內的類別順序、影像尺寸與正規化設定進行推論。</p><code id="checkpoint-name">—</code><p id="checkpoint-updated"></p></article><article><span class="info-number">03 / EVALUATION</span><h3>F1 與 recall 一起看</h3><p>新訓練以驗證集 F1／recall 的平均值選模，同分優先較高 recall，再比較較低 loss。上方指標來自當前權重；舊權重未記錄的數據會留空。</p></article></div>
+        <div class="info-grid"><article><span class="info-number">01 / INPUT</span><h3>先確認，再分類</h3><p>獨立輸入檢查會先篩選番茄葉片；未通過時會提示重新上傳，不會產生病害結果。此檢查仍可能誤拒或誤放行。</p></article><article><span class="info-number">02 / MODEL</span><h3>沿用訓練時的處理方式</h3><p id="model-description">依據權重內的類別順序、影像尺寸與正規化設定進行推論。</p><code id="checkpoint-name">—</code><p id="checkpoint-updated"></p></article><article><span class="info-number">03 / EVALUATION</span><h3>F1 與 recall 一起看</h3><p>新訓練以驗證集 F1／recall 的平均值選模，同分優先較高 recall，再比較較低 loss。</p></article></div>
         <details class="classes-details"><summary>查看當前模型支援的類別 <span id="supported-count"></span><span aria-hidden="true">＋</span></summary><div id="supported-classes" class="class-chips"></div></details>
       </section>
       <footer class="page-footer"><span>leaflab <span class="footer-divider">/</span> COMP7015 · 番茄葉片病害分類</span><span>MADE FOR RESEARCH & DEMONSTRATION</span></footer>

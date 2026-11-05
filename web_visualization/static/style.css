@@ -41,7 +41,7 @@ h1,h2,h3,p{margin:0}
 .text-button{background:none;color:var(--green);font-size:11px;padding:3px}
 .text-button:hover{text-decoration:underline}
 main{max-width:1285px;margin:auto;padding:43px 45px 0}
-.intro{display:flex;justify-content:space-between;align-items:center;gap:25px}
+.intro{display:flex;justify-content:space-between;align-items:center;gap:25px;margin-bottom:30px}
 .eyebrow{font-size:9px;font-weight:600;letter-spacing:2.2px;color:#718262;display:flex;align-items:center;gap:8px}
 .eyebrow>span{display:block;width:16px;height:1px;background:#78965b}
 h1{font:500 clamp(29px,3.1vw,43px)/1.45 var(--serif);letter-spacing:2px;margin:17px 0 15px}
@@ -50,13 +50,6 @@ h1{font:500 clamp(29px,3.1vw,43px)/1.45 var(--serif);letter-spacing:2px;margin:1
 .intro-stamp{width:158px;flex-shrink:0;color:#8a9e76;margin-right:18px;position:relative}
 .intro-stamp svg{display:block;width:100%}
 .intro-stamp span{display:block;font-size:7px;letter-spacing:2px;text-align:center;margin-top:8px}
-.metrics{display:grid;grid-template-columns:repeat(4,1fr);margin:30px 0 27px;border:1px solid var(--line);border-radius:7px;background:#f3f5ec;padding:20px 0}
-.metric{padding:0 23px;border-right:1px solid #dfe4d5;min-width:0}
-.metric:last-child{border:0}
-.metric-label{font-size:10px;color:#7b8571;display:block;white-space:nowrap}
-.metric strong{font:400 27px/1.5 var(--serif);display:block;letter-spacing:-.7px;margin-top:3px}
-.metric:first-child strong{font-size:26px;letter-spacing:-.5px}
-.metric-note{font-size:9px;color:#89917e}
 .analysis-grid{display:grid;grid-template-columns:1.1fr 1fr;gap:22px}
 .panel{border:1px solid var(--line);background:var(--paper);border-radius:9px;overflow:hidden;min-width:0}
 .panel-header{min-height:63px;padding:18px 23px;display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid #edf0e7}
@@ -165,7 +158,7 @@ h1{font:500 clamp(29px,3.1vw,43px)/1.45 var(--serif);letter-spacing:2px;margin:1
 .intro h1{font-size:45px}
 .dropzone{height:270px}
 .result-content{min-height:420px}
-.metrics{margin-top:35px}
+.intro{margin-bottom:35px}
 }
 
 @media(max-width:1150px){.sidebar{width:180px;padding:35px 16px 22px}
@@ -174,8 +167,6 @@ h1{font:500 clamp(29px,3.1vw,43px)/1.45 var(--serif);letter-spacing:2px;margin:1
 .sidebar-footer{font-size:7px}
 .topbar{padding:0 30px}
 main{padding:35px 30px 0}
-.metric{padding:0 16px}
-.metric-label{font-size:9px}
 .intro-stamp{width:125px;margin-right:0}
 .analysis-grid{gap:16px}
 .upload-content{padding:17px}
@@ -203,11 +194,6 @@ main{padding:35px 30px 0}
 .analysis-grid{grid-template-columns:1fr 1fr}
 .intro h1{font-size:32px}
 .intro-stamp{width:106px}
-.metrics{grid-template-columns:repeat(2,1fr);gap:18px 0;padding:19px 0}
-.metric:nth-child(2){border:0}
-.metric{padding:0 20px}
-.metric strong{font-size:25px}
-.metric-label{font-size:10px}
 .intro-copy{font-size:11px}
 .prediction-top{flex-direction:column;align-items:flex-start}
 .score-ring{width:67px;height:67px}
@@ -234,19 +220,13 @@ main{padding:35px 30px 0}
 .slash{margin:0 6px}
 .connection{font-size:8px;gap:5px}
 main{padding:27px 21px 0}
-.intro{gap:10px}
+.intro{gap:10px;margin-bottom:24px}
 .intro-stamp{width:80px}
 .intro-stamp span{font-size:5px;letter-spacing:.7px}
 .eyebrow{font-size:7px;letter-spacing:1.3px}
 .intro h1{font-size:29px;line-height:1.5;letter-spacing:1.3px;margin-top:14px}
 .intro-copy{font-size:10px}
 .desktop-break{display:none}
-.metrics{margin:24px 0 20px;padding:16px 0;gap:13px}
-.metric{padding:0 17px}
-.metric-label{font-size:9px}
-.metric strong{font-size:24px;margin-top:1px}
-.metric:first-child strong{font-size:24px}
-.metric-note{font-size:8px}
 .analysis-grid{grid-template-columns:1fr;gap:19px}
 .panel-header{min-height:57px;padding:15px 19px}
 .panel-header h2{font-size:12px}

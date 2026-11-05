@@ -7,7 +7,6 @@ const element = (tag, className, text) => {
   return node;
 };
 let selectedFile = null, previewURL = null, ready = false, busy = false, lastResult = null, selectionVersion = 0;
-const percent = (value) => typeof value === "number" ? `${(value * 100).toFixed(2)}%` : "—";
 const scoreText = (value) => `${(value * 100).toFixed(2)}%`;
 
 function syncControls() {
@@ -196,13 +195,6 @@ async function analyze() {
 }
 
 function updateModel(model) {
-  $("architecture").textContent = model.architecture === "resnet18" ? "ResNet18" : model.architecture.toUpperCase();
-  $("class-count").textContent = `${model.classes.length} 個分類 · ${model.device.toUpperCase()} 推論`;
-  $("metric-f1").textContent = percent(model.validation_macro_f1);
-  $("metric-recall").textContent = percent(model.validation_macro_recall);
-  $("metric-combined").textContent = percent(model.validation_selection_score);
-  $("recall-note").textContent = model.validation_macro_recall === null ? "當前權重未記錄" : "各類別召回率平均";
-  $("combined-note").textContent = model.validation_selection_score === null ? "當前權重未記錄" : "兩項各佔 50%";
   $("checkpoint-name").textContent = `${model.name} · ${model.selection_mode === "latest" ? "自動載入最新權重" : "固定指定權重"}`;
   $("checkpoint-updated").textContent = model.checkpoint_updated_at
     ? `權重更新：${new Date(model.checkpoint_updated_at).toLocaleString("zh-HK", {timeZone: "Asia/Hong_Kong", hour12: false})}（香港時間）` : "";
