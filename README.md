@@ -29,7 +29,7 @@ The training pipeline compares a custom CNN and an ImageNet-pretrained ResNet18 
 
 A separate model screens uploads for tomato leaves. The app preprocesses accepted images using the classifier checkpoint's settings and ranks the supported classes, including healthy leaves, by softmax score.
 
-## Retrain the classifier (optional)
+## Retrain the classifier 
 
 Training uses `color/`, `grayscale/`, and `leaf-map.json` under `data/plantvillage/`. Run this command from the project root.
 
