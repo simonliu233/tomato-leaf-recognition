@@ -1,44 +1,54 @@
 # Leaf Lab
 
-Leaf Lab is a COMP7015 project that compares tomato leaf classifiers and demonstrates a trained model in a local web app.
+Leaf Lab is a COMP7015 project that compares tomato leaf disease classifiers on PlantVillage and serves predictions in a local web demo.
 
-## Requirements
+## Setup
 
-- Python 3.11 or later and a web browser.
-- PyTorch, torchvision, Pillow, NumPy, pandas, scikit-learn, and Matplotlib. [Dependency versions](requirements.txt)
-- The bundled checkpoints `weights/model_full.pt` and `weights/input_guard.pt`. The demo runs on CPU by default.
+Use Python 3.11 or later and a web browser. The project uses PyTorch, torchvision, Pillow, NumPy, pandas, scikit-learn, and Matplotlib. [Dependency versions](requirements.txt)
 
-For a fresh Windows setup, run these commands from the project root.
+Run these commands from the project root in Windows PowerShell.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe install_dependencies.py
 ```
 
-## Run the demo
+The installer selects a PyTorch build for the CPU or a compatible NVIDIA GPU. Pass `--cpu` to force the CPU build.
 
-1. Double-click `start_demo.cmd` and wait for the models to load.
-2. Open [Leaf Lab](http://127.0.0.1:8000) in your browser.
-3. Upload a JPG, PNG, or WebP image up to 10 MB. Click **Analyze** (shown as **開始分析**) to see the ranked predictions.
+## Run the web demo
 
-Press `Ctrl+C` in the terminal to stop the server.
-
-## How it works
-
-The training pipeline compares a custom CNN and an ImageNet-pretrained ResNet18 on paired color and grayscale PlantVillage images. Photos of the same leaf stay in the same split. The training script selects checkpoints by averaging validation macro-F1 and macro-recall. [Model report](docs/model-report.md)
-
-A separate model screens uploads for tomato leaves. The app preprocesses accepted images using the classifier checkpoint's settings and ranks the supported classes, including healthy leaves, by softmax score.
-
-## Retrain the classifier 
-
-Training uses `color/`, `grayscale/`, and `leaf-map.json` under `data/plantvillage/`. Run this command from the project root.
+Place `input_guard.pt` and a compatible classifier checkpoint in `weights/`. By default, the demo loads the most recently modified file among `model_full.pt`, `model_optimized.pt`, and `trained_model.pt`. Pass `--checkpoint PATH` to select a specific classifier.
 
 ```powershell
+.\.venv\Scripts\python.exe -B -m web_visualization.server
+```
+
+Open the [local demo](http://127.0.0.1:8000), upload an image, and click **Analyze** (`開始分析`). The demo uses the CPU by default. Press `Ctrl+C` in the terminal to stop it.
+
+## Retrain the models
+
+Copy PlantVillage's `raw/color/` and `raw/grayscale/` folders and its `leaf-map.json` into `data/plantvillage/`. Keep the class folders inside each image directory. [PlantVillage dataset](https://github.com/spMohanty/PlantVillage-Dataset)
+
+```powershell
+.\.venv\Scripts\python.exe -B -m model_training.train --audit-only
 .\.venv\Scripts\python.exe -B -m model_training.train --device auto --export-model
 ```
 
-Training saves metrics to `results/` and exports `weights/trained_model.pt`. The demo automatically loads the newest classifier checkpoint.
+The audit checks image pairing and splits. Training writes metrics and plots to `results/` and exports `weights/trained_model.pt`. With `--device auto`, training uses CUDA when available.
 
-## Note
+To build `weights/input_guard.pt`, put `caltech-101.zip` in `data/caltech101/` and run the command below after ResNet18 training has cached the ImageNet weights. For a local copy of those weights, pass `--backbone-weights PATH`. [Caltech-101 dataset](https://data.caltech.edu/records/mzrjq-6wc02)
 
-Use a clear photo of a single tomato leaf. Field photos and conditions outside the trained classes can produce misleading scores.
+```powershell
+.\.venv\Scripts\python.exe -B -m model_training.train_input_guard --device auto
+```
+
+## How it works
+
+1. The pipeline pairs color and grayscale images and uses `leaf-map.json` to keep photos of the same physical leaf together in a class-stratified 70/15/15 train, validation, and test split.
+2. It compares a custom three-block CNN with an ImageNet-pretrained ResNet18. It selects the classifier checkpoint by the mean of validation macro-F1 and macro-recall.
+3. A separate input guard screens uploads for tomato leaves. For accepted images, the app uses the classifier checkpoint's preprocessing settings and ranks the supported classes, including healthy leaves, by softmax score.
+
+## Notes
+
+- Use a clear photo of one tomato leaf. The demo accepts single-frame JPG, PNG, and WebP images up to 10 MiB and 24 megapixels, with both sides at least 32 pixels.
+- The guard and classifier can make mistakes. Field photos and conditions outside the trained classes can receive high scores for the wrong class.
