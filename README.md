@@ -1,6 +1,6 @@
 # 番茄葉片識別
 
-Leaf Lab is a COMP7015 group project. It compares tomato leaf disease classifiers on PlantVillage and provides a local web demo with a separate tomato-leaf input check.
+It compares tomato leaf disease classifiers on PlantVillage and provides a local web demo with a separate tomato-leaf input check.
 
 ## Install
 
