@@ -48,7 +48,9 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(verify_bundle(bundle), release)
         releases = self.root / "releases"
         target = install_bundle(bundle, releases)
-        self.assertEqual(installed_demo(releases), target)
+        active_release = installed_demo(releases)
+        self.assertIsNotNone(active_release)
+        self.assertTrue(active_release.samefile(target))
         self.assertEqual(install_bundle(bundle, releases), target)
         self.assertEqual(len(select_samples(target / "samples.csv", include_object=True)), len(PHOTO_FILES))
 
@@ -59,5 +61,7 @@ class AssetTests(unittest.TestCase):
                 altered.writestr(name, bytes([data[0] ^ 1]) + data[1:] if name == GUARD_FILE else data)
         with self.assertRaisesRegex(ValueError, "Incorrect SHA-256"):
             install_bundle(damaged, releases)
-        self.assertEqual(installed_demo(releases), target)
+        active_release = installed_demo(releases)
+        self.assertIsNotNone(active_release)
+        self.assertTrue(active_release.samefile(target))
         self.assertEqual((target / GUARD_FILE).read_bytes(), b"input gate")
