@@ -1,10 +1,25 @@
 """Checkpoint-described image preprocessing for training and evaluation."""
 
-from PIL import Image
+from PIL import Image, ImageOps
 from torchvision import transforms as T
 
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
+IMAGE_SIZE_MESSAGE = "image size must be a multiple of 28 between 56 and 1024"
+
+
+def valid_image_size(size):
+    return type(size) is int and 56 <= size <= 1024 and size % 28 == 0
+
+
+def canonical_image(image):
+    """Decode EXIF orientation and composite transparent images onto white."""
+    corrected = ImageOps.exif_transpose(image)
+    if "A" not in corrected.getbands() and "transparency" not in corrected.info:
+        return corrected if corrected.mode == "RGB" else corrected.convert("RGB")
+    rgba = corrected.convert("RGBA")
+    background = Image.new("RGBA", rgba.size, "white")
+    return Image.alpha_composite(background, rgba).convert("RGB")
 
 
 class ResizeWithPadding:

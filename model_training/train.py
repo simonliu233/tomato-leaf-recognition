@@ -6,36 +6,21 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse
 import json
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from project_paths import TRAINING_RESULTS_DIR, WEIGHTS_DIR
+from project_paths import WEIGHTS_DIR, create_result_directory
 
 import pandas as pd
 import torch
 
 from model_training.config import CONDITIONS, TRIALS, Hyperparameters, Settings
-from data_processing.data import prepare_data
-from model_training.engine import detailed_results, evaluate, inference_cost, recall_diagnostics, select_device, train_model
+from data_processing.data import prepare_data, split_fingerprint
+from data_processing.preprocessing import IMAGE_SIZE_MESSAGE, valid_image_size
+from model_training.engine import detailed_results, evaluate_conditions, inference_cost, recall_diagnostics, select_device, train_model
+from model_training.optimize import OptimizationOptions, run_optimization
 from model_training.plots import plot_class_recall, plot_robustness, plot_run, show_examples
 from model_training.checkpoint import ModelExporter
 from model_training.selection import SELECTION_POLICY, selection_score, validation_key
-
-
-def create_result_directory(root=None):
-    """Allocate a dated folder at run start; keep previous runs on the same day."""
-    root = Path(root) if root is not None else TRAINING_RESULTS_DIR
-    date = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
-    name = date
-    index = 1
-    while True:
-        path = root / (name if index == 1 else f"{name}_{index}")
-        try:
-            path.mkdir(parents=True, exist_ok=False)
-        except FileExistsError:
-            index += 1
-        else:
-            return path
 
 
 def tune(frame, names, model_name, settings, device):
@@ -59,7 +44,8 @@ def tune(frame, names, model_name, settings, device):
 
 
 def run_experiment(frame, names, representation, model_name, augmentation, seed,
-                   hp, settings, device, plots=True, conditions=CONDITIONS, exporter=None, output_dir=None):
+                   hp, settings, device, plots=True, conditions=CONDITIONS, exporter=None,
+                   output_dir=None, optimization_baseline=None):
     output_dir = Path(output_dir) if output_dir is not None else None
     if plots:
         output_dir = output_dir if output_dir is not None else create_result_directory()
@@ -70,8 +56,9 @@ def run_experiment(frame, names, representation, model_name, augmentation, seed,
     print(f"\n{'=' * 70}\n{title}\nHyperparameters: {asdict(hp)}", flush=True)
     model, history, info = train_model(frame, names, representation, model_name, augmentation,
                                         hp, settings, seed, device)
-    if exporter is not None:
-        exporter.consider(model, names, model_name, representation, augmentation, seed, hp, settings, info)
+    for target in (exporter, optimization_baseline):
+        if target is not None:
+            target.consider(model, names, model_name, representation, augmentation, seed, hp, settings, info)
     validation_recall = info["best_val_per_class_recall"]
     print("Selected-epoch validation recall by class:")
     print(pd.DataFrame(validation_recall).to_string(index=False))
@@ -89,9 +76,14 @@ def run_experiment(frame, names, representation, model_name, augmentation, seed,
     prediction_tables = []
     clean_f1 = None
     latency = inference_cost(model, settings.image_size, device, settings.amp and device.type == "cuda")
-    for condition in conditions:
-        scores, y, predictions = evaluate(model, test, names, representation, settings, hp,
-                                           seed, device, condition)
+    if not conditions or conditions[0][0] != "clean":
+        raise ValueError("The clean condition must be evaluated first.")
+    evaluations, timing = evaluate_conditions(model, test, names, representation, settings, hp,
+                                               device, conditions)
+    if output_dir is not None:
+        (output_dir / f"{prefix}_evaluation_timing.json").write_text(
+            json.dumps(timing, indent=2), encoding="utf-8")
+    for condition, (scores, y, predictions) in zip(conditions, evaluations):
         _, class_recall = recall_diagnostics(y, predictions, names)
         per_class_rows.extend(dict(split="test", condition=condition[0], severity=condition[1], **row)
                               for row in class_recall)
@@ -111,8 +103,6 @@ def run_experiment(frame, names, representation, model_name, augmentation, seed,
                 if seed == settings.seeds[0]:
                     show_examples(test, names, y, predictions, representation,
                                   output_dir / f"{prefix}_errors.png")
-        if clean_f1 is None:
-            raise ValueError("The clean condition must be evaluated first.")
         records.append(dict(representation=representation, model=model_name,
                             augmentation=augmentation, seed=seed, condition=condition[0],
                             severity=condition[1], **scores, f1_drop=clean_f1-scores["f1"],
@@ -171,6 +161,14 @@ def parse_args():
     parser.add_argument("--warmup-epochs", type=int, default=defaults.warmup_epochs)
     parser.add_argument("--patience", type=int, default=defaults.patience)
     parser.add_argument("--workers", type=int, default=defaults.workers)
+    parser.add_argument("--eval-workers", type=int, default=defaults.eval_workers)
+    parser.add_argument("--segmented", type=Path, default=defaults.segmented,
+                        help="Optional class folders of segmented images for advanced fine-tuning")
+    parser.add_argument("--optimize", action="store_true",
+                        help="After training, fine-tune the best color ResNet18 from this run")
+    parser.add_argument("--optimization-candidate-epochs", type=int, default=8)
+    parser.add_argument("--optimization-final-epochs", type=int, default=16)
+    parser.add_argument("--optimization-seed", type=int, default=42)
     parser.add_argument("--image-size", type=int, default=defaults.image_size)
     parser.add_argument("--split-seed", type=int, default=defaults.split_seed)
     parser.add_argument("--class-balance", action="store_true", help="Inverse-frequency loss weights from TRAIN only")
@@ -181,18 +179,24 @@ def parse_args():
     parser.add_argument("--export-model", type=Path, nargs="?", const=WEIGHTS_DIR / "trained_model.pt", metavar="PATH",
                         help="Export best validation F1/recall model; without PATH saves to weights/trained_model.pt")
     args = parser.parse_args()
-    if min(args.epochs, args.tune_epochs, args.patience) < 1 or args.workers < 0:
-        parser.error("epochs/tune-epochs/patience must be positive and workers >= 0")
-    if args.image_size < 56 or args.image_size % 28:
-        parser.error("image-size must be a multiple of 28 and at least 56 (default 224)")
+    if min(args.epochs, args.tune_epochs, args.patience,
+           args.optimization_candidate_epochs, args.optimization_final_epochs) < 1:
+        parser.error("Epoch budgets and patience must be positive")
+    if min(args.workers, args.eval_workers) < 0:
+        parser.error("Worker counts must be nonnegative")
+    if not valid_image_size(args.image_size):
+        parser.error(IMAGE_SIZE_MESSAGE)
+    if args.optimize and ("resnet18" not in args.models or "color" not in args.representations):
+        parser.error("--optimize requires the color representation and ResNet18")
+    epoch_budget = args.epochs if args.no_tune else min(args.epochs, args.tune_epochs)
     if args.warmup_epochs < 0 or (not args.audit_only and "resnet18" in args.models
-                                and min(args.epochs, args.tune_epochs) <= args.warmup_epochs):
+                                and epoch_budget <= args.warmup_epochs):
         parser.error("ResNet epoch budgets must exceed warmup-epochs so fine-tuning actually runs")
     for values in (args.seeds, args.models, args.representations, args.augmentations):
         if len(values) != len(set(values)):
             parser.error("Duplicate seeds/models/representations/augmentations are not allowed")
     fields = ("color", "grayscale", "leaf_map", "epochs", "tune_epochs", "warmup_epochs",
-              "patience", "workers", "image_size", "split_seed", "class_balance")
+              "patience", "workers", "eval_workers", "segmented", "image_size", "split_seed", "class_balance")
     settings = replace(defaults, **{key: getattr(args, key) for key in fields},
                        seeds=tuple(args.seeds), amp=not args.no_amp)
     return args, settings
@@ -207,13 +211,15 @@ def main():
     device = select_device(args.device)
     output_dir = create_result_directory()
     print(f"Training results will be saved to: {output_dir}", flush=True)
+    split_sha256 = split_fingerprint(frame)
     frame[["image_id", "leaf_id", "class", "label", "split"]].to_csv(
         output_dir / "split_manifest.csv", index=False)
     (output_dir / "protocol.json").write_text(json.dumps(
         dict(selection_policy=SELECTION_POLICY, selection_formula="0.5 * val_macro_f1 + 0.5 * val_macro_recall",
              classes=names, settings=asdict(settings),
              models=args.models, representations=args.representations, augmentations=args.augmentations,
-             tuning=not args.no_tune, conditions=CONDITIONS,
+             tuning=not args.no_tune, conditions=CONDITIONS, split_sha256=split_sha256,
+             optimize=args.optimize,
              disease_miss_rate_definition="true diseased predicted healthy / all true diseased",
              recall_scope="Image-level rates; physical leaves are grouped before splitting"),
         default=str, indent=2, allow_nan=False), encoding="utf-8")
@@ -226,14 +232,19 @@ def main():
     if not args.no_tune:
         pd.concat(tuning, ignore_index=True).to_csv(output_dir / "tuning.csv", index=False)
     results, histories = [], {}
-    exporter = ModelExporter(args.export_model) if args.export_model else None
+    exporter = ModelExporter(args.export_model, split_sha256) if args.export_model else None
+    run_weights = WEIGHTS_DIR / "runs" / output_dir.name
+    baseline = (ModelExporter(run_weights / "baseline_color_resnet18.pt", split_sha256)
+                if args.optimize else None)
     from itertools import product
 
     for representation, name, augmentation, seed in product(
             args.representations, args.models, args.augmentations, settings.seeds):
+        eligible_baseline = baseline if representation == "color" and name == "resnet18" else None
         records, history = run_experiment(frame, names, representation, name, augmentation, seed,
                                            hyperparameters[name], settings, device, plots=not args.no_plots,
-                                           exporter=exporter, output_dir=output_dir)
+                                           exporter=exporter, output_dir=output_dir,
+                                           optimization_baseline=eligible_baseline)
         results.extend(records)
         histories[(representation, name, augmentation, seed)] = history
         pd.DataFrame(results).to_csv(output_dir / "metrics.csv", index=False)
@@ -242,6 +253,12 @@ def main():
     if not args.no_plots:
         plot_robustness(results, output_dir / "robustness.png")
     print(f"Training results saved to: {output_dir}", flush=True)
+    if baseline is not None:
+        options = OptimizationOptions(baseline.path, args.optimization_candidate_epochs,
+                                      args.optimization_final_epochs, args.optimization_seed,
+                                      str(device), plots=not args.no_plots)
+        run_optimization(options, settings, output_dir / "optimization",
+                         prepared=(frame, names), checkpoint_dir=run_weights / "optimization")
     return results, histories, tuning
 
 

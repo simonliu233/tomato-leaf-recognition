@@ -7,11 +7,13 @@ import torch
 
 from data_processing.preprocessing import MEAN, STD
 from model_training.selection import SELECTION_POLICY, selection_score, validation_key
+from project_paths import atomic_output
 
 
 class ModelExporter:
-    def __init__(self, path):
+    def __init__(self, path, split_sha256=None):
         self.path = Path(path)
+        self.split_sha256 = split_sha256
         self.best_key = None
 
     def consider(self, model, classes, architecture, representation, augmentation,
@@ -32,7 +34,10 @@ class ModelExporter:
                         training_crop=settings.training_crop,
                         segmented_probability=settings.segmented_probability,
                         fine_tune_layers=settings.fine_tune_layers,
-                        backbone_lr_factor=settings.backbone_lr_factor)
+                        backbone_lr_factor=settings.backbone_lr_factor,
+                        class_balance=settings.class_balance)
+        if self.split_sha256 is not None:
+            metadata["split_sha256"] = self.split_sha256
         if "best_val_recall" in info:
             metadata.update(validation_macro_recall=float(info["best_val_recall"]),
                             validation_selection_score=selection_score(info["best_val_f1"], info["best_val_recall"]),
@@ -45,13 +50,8 @@ class ModelExporter:
             metadata["validation_per_class_recall"] = info["best_val_per_class_recall"]
         packet = dict(format_version=1, metadata=metadata,
                       state_dict={key: value.detach().cpu() for key, value in model.state_dict().items()})
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        try:
+        with atomic_output(self.path) as temporary:
             torch.save(packet, temporary)
-            temporary.replace(self.path)
-        finally:
-            temporary.unlink(missing_ok=True)
         self.best_key = key
         print(f"Exported model: {self.path} (validation macro-F1={info['best_val_f1']:.6f}, "
               f"selection score={key[0]:.6f}, "

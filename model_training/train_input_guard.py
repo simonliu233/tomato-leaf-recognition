@@ -4,7 +4,7 @@ Disease weights and the original coursework training protocol are never modified
 Selection uses validation only. The held-out test is opened after selection is frozen.
 """
 import argparse
-from collections import Counter
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -22,11 +22,14 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset, DataLoader
 
-from model_training.config import DATA_ROOT, Settings
+from model_training.config import Settings
 from data_processing.data import prepare_data, resolve_leaf
-from model_training.input_guard import ACCEPTANCE_RULE, DEFAULT_GUARD, GUARD_CLASSES, make_backbone, validate_guard
-from project_paths import CALTECH_ROOT, portable_image_path, resolve_image_path
-from data_processing.preprocessing import inference_transform
+from model_training.input_guard import (
+    ACCEPTANCE_RULE, DEFAULT_GUARD, GUARD_CLASSES, accepted_tomato, make_backbone,
+    quality_reason, validate_guard,
+)
+from project_paths import CALTECH_ROOT, ROOT, atomic_output, create_result_directory, installed_demo, portable_image_path, resolve_image_path
+from data_processing.preprocessing import canonical_image, inference_transform
 
 EXCLUDED_OBJECTS = {"BACKGROUND_Google", "Faces_easy", "bonsai", "lotus", "sunflower", "water_lilly"}
 SOURCE_URL = "https://data.caltech.edu/records/mzrjq-6wc02"
@@ -89,19 +92,20 @@ def synthetic_image(seed):
     return Image.fromarray(pixels)
 
 
-def build_manifest(object_root, positive_manifest=None):
+def build_manifest(object_root, positive_manifest=None, settings=None):
     # Reconstruct the same audited split when no saved manifest is supplied.
+    settings = settings or Settings()
     original = (pd.read_csv(positive_manifest) if positive_manifest is not None
-                else prepare_data(Settings())[0])
+                else prepare_data(settings)[0])
     if original.groupby("leaf_id").split.nunique().max() != 1:
         raise ValueError("Original physical-leaf split is invalid.")
     records = []
     for row in original.to_dict("records"):
-        path = DATA_ROOT / "color" / row["image_id"]
+        path = settings.color / row["image_id"]
         records.append(dict(path=str(path), group=row["leaf_id"], category=row["class"],
                             source="tomato", label=0, split=row["split"], variant="clean"))
-    leaf_map = json.loads((DATA_ROOT / "leaf-map.json").read_text())
-    for folder in sorted((DATA_ROOT / "color").iterdir()):
+    leaf_map = json.loads(settings.leaf_map.read_text(encoding="utf-8"))
+    for folder in sorted(settings.color.iterdir()):
         if not folder.is_dir() or folder.name.startswith("Tomato___"):
             continue
         grouped = {}
@@ -178,23 +182,24 @@ class Images(Dataset):
             image = synthetic_image(int(row["path"].split(":")[1]))
         else:
             with Image.open(resolve_image_path(row["path"])) as source:
-                image = ImageOps.exif_transpose(source).convert("RGB")
+                image = canonical_image(source)
         if row["variant"] == "augmented":
             seed = stable_number(row["group"])
             image = ImageOps.mirror(image)
             image = ImageEnhance.Brightness(image).enhance(.65 if seed % 2 else 1.35)
-        return self.transform(image)
+        return self.transform(image), quality_reason(image) is None
 
 
 def encode(model, frame, device, workers):
     loader = DataLoader(Images(frame), batch_size=96, shuffle=False, num_workers=workers)
-    features = []
+    features, quality = [], []
     with torch.inference_mode():
-        for i, images in enumerate(loader):
+        for i, (images, detail_ok) in enumerate(loader):
             features.append(F.normalize(model(images.to(device)).float(), dim=1).cpu())
+            quality.append(detail_ok)
             if i % 40 == 0:
                 print(f"Features: {min((i+1)*96,len(frame))}/{len(frame)}", flush=True)
-    return torch.cat(features).numpy()
+    return torch.cat(features).numpy(), torch.cat(quality).numpy()
 
 
 def similarities(x, references):
@@ -212,28 +217,37 @@ def metrics(frame, accepted):
     return result
 
 
-def calibrate(frame, scores):
+def deployed_probabilities(classifier, features):
+    weight = torch.tensor(classifier.coef_, dtype=torch.float32)
+    bias = torch.tensor(classifier.intercept_, dtype=torch.float32)
+    with torch.inference_mode():
+        embeddings = torch.from_numpy(features).float()
+        return F.linear(embeddings, weight, bias).softmax(dim=1).numpy()
+
+
+def calibrate(frame, probabilities, detail_ok):
     tomato = frame.label.to_numpy() == 0
+    eligible_for_gate = accepted_tomato(probabilities, detail_ok, 0.0)
     threshold = .5
     for source, part in frame[~tomato].groupby("source"):
         indices = part.index.to_numpy()
         allowed = int(.01 * len(indices))
-        eligible = sorted(scores[indices], reverse=True)
+        eligible = sorted(probabilities[indices[eligible_for_gate[indices]], 0], reverse=True)
         if len(eligible) > allowed:
             threshold = max(threshold, float(eligible[allowed]) + .002)
     if threshold >= 1.:
         raise RuntimeError("No safe validation operating point found.")
-    accepted = scores >= threshold
+    accepted = accepted_tomato(probabilities, detail_ok, threshold)
     rank = (float(accepted[tomato].mean()), -float(accepted[~tomato].mean()))
-    # Keep the legacy metadata slot for checkpoint compatibility; it is not a decision rule.
     return rank, threshold, 0., metrics(frame, accepted)
 
 
 def load_feature_backbone(weights_path=None):
     """Load fixed ImageNet features from a local weight file or the shipped guard."""
     cached = Path(torch.hub.get_dir())/"checkpoints"/"resnet18-f37072fd.pth"
-    source = Path(weights_path) if weights_path is not None else (
-        cached if cached.is_file() else DEFAULT_GUARD)
+    demo = installed_demo() if weights_path is None and not DEFAULT_GUARD.is_file() else None
+    guard = demo / DEFAULT_GUARD.name if demo is not None else DEFAULT_GUARD
+    source = Path(weights_path) if weights_path is not None else (cached if cached.is_file() else guard)
     if not source.is_file():
         raise FileNotFoundError(
             "Fixed ImageNet features are missing. Supply --backbone-weights with "
@@ -268,7 +282,7 @@ def feature_signature(frame, backbone_digest):
     canonical["path"] = frame.path.map(lambda value: value if value.startswith("synthetic:")
                                       else portable_image_path(value).removeprefix("data_processing/"))
     canonical["image_sha256"] = frame.path.map(digests)
-    return hashlib.sha256(("guard-features-v2:resize224-imagenet-exif-synthetic-v1\n"
+    return hashlib.sha256(("guard-features-v3:resize224-imagenet-exif-alpha-synthetic-v1-detail\n"
                            + backbone_digest + canonical.to_csv(index=False)).encode()).hexdigest()
 
 
@@ -277,9 +291,12 @@ def load_feature_cache(path, signature, rows):
         if str(saved["signature"]) != signature:
             raise ValueError("Feature cache belongs to different data or weights; choose a new --results folder.")
         features = saved["features"]
+        quality = saved["quality"]
     if features.shape != (rows, 512) or not np.isfinite(features).all():
         raise ValueError("Invalid cached feature shape or values; choose a new --results folder.")
-    return features
+    if quality.shape != (rows,) or quality.dtype != np.bool_:
+        raise ValueError("Invalid cached image-quality flags; choose a new --results folder.")
+    return features, quality
 
 
 def main():
@@ -287,6 +304,10 @@ def main():
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--objects", type=Path, default=CALTECH_ROOT)
+    defaults = Settings()
+    parser.add_argument("--color", type=Path, default=defaults.color)
+    parser.add_argument("--grayscale", type=Path, default=defaults.grayscale)
+    parser.add_argument("--leaf-map", type=Path, default=defaults.leaf_map)
     parser.add_argument("--manifest", type=Path, help="Saved disease split; default: reconstruct the audited split")
     parser.add_argument("--output", type=Path, default=DEFAULT_GUARD,
                         help="Output checkpoint (default: %(default)s)")
@@ -304,32 +325,33 @@ def main():
     torch.set_num_threads(4)
     torch.backends.cudnn.benchmark = False
     object_root = extract_objects(args.objects)
-    frame = build_manifest(object_root, args.manifest)
+    settings = replace(defaults, color=args.color, grayscale=args.grayscale, leaf_map=args.leaf_map)
+    frame = build_manifest(object_root, args.manifest, settings)
     print(frame.groupby(["source", "split"]).size().to_string(), flush=True)
     device = torch.device("cuda" if args.device == "auto" and torch.cuda.is_available()
                           else "cpu" if args.device == "auto" else args.device)
     backbone, backbone_digest = load_feature_backbone(args.backbone_weights)
     backbone.to(device).eval()
     signature = feature_signature(frame, backbone_digest)
-    cache = args.results/"features.npz" if args.results is not None else None
-    x = load_feature_cache(cache, signature, len(frame)) if cache is not None and cache.is_file() else None
+    cache = args.results/"features_with_quality.npz" if args.results is not None else None
+    encoded = load_feature_cache(cache, signature, len(frame)) if cache is not None and cache.is_file() else None
     if args.audit_only:
         print(f"Input guard audit passed: {len(frame)} rows; device={device}; signature={signature}", flush=True)
         return
     if args.results is None:
-        from model_training.train import create_result_directory
         args.results = create_result_directory()/"input_guard"
     args.results.mkdir(parents=True, exist_ok=True)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    cache = args.results/"features.npz"
-    if x is None:
-        x = encode(backbone, frame, device, args.workers)
-    if not np.isfinite(x).all():
-        raise ValueError("Non-finite features.")
-    # No existing manifest is changed until weights, data and cache are validated.
+    cache = args.results/"features_with_quality.npz"
+    x, quality = encoded if encoded is not None else encode(backbone, frame, device, args.workers)
+    if not np.isfinite(x).all() or (np.linalg.norm(x, axis=1) < 1e-6).any():
+        raise ValueError("Non-finite or empty features.")
     if not cache.is_file():
-        np.savez_compressed(cache, features=x, signature=signature)
-    frame.to_csv(args.results/"manifest.csv", index=False)
+        with atomic_output(cache) as temporary:
+            with temporary.open("wb") as stream:
+                np.savez_compressed(stream, features=x, quality=quality, signature=signature)
+    manifest = args.results/"manifest.csv"
+    with atomic_output(manifest) as temporary:
+        frame.to_csv(temporary, index=False)
     print(f"Input guard results: {args.results}", flush=True)
     train_mask = frame.split.to_numpy() == "train"
     val_mask = frame.split.to_numpy() == "val"
@@ -346,15 +368,18 @@ def main():
         classifier.fit(x[train_mask], frame.loc[train_mask,"label"].to_numpy())
         if classifier.classes_.tolist() != [0, 1, 2]:
             raise ValueError("Invalid gate class ordering.")
-        scores = classifier.predict_proba(x[val_mask])[:,0]
-        choice = calibrate(val, scores)
+        probabilities = deployed_probabilities(classifier, x[val_mask])
+        choice = calibrate(val, probabilities, quality[val_mask])
         print(f"VALIDATION C={strength} recall={choice[0][0]:.5f} false_accept={-choice[0][1]:.5f} threshold={choice[1]:.5f}", flush=True)
         if selected is None or choice[0] > selected[0][0]:
             selected = (choice, classifier, strength)
     choice, classifier, strength = selected
     if choice[0][0] < .95:
         raise RuntimeError("Gate rejected too many validation tomato leaves; refusing to deploy.")
+    manifest = manifest.resolve()
+    manifest_reference = manifest.relative_to(ROOT) if manifest.is_relative_to(ROOT) else manifest
     metadata = dict(classes=GUARD_CLASSES, architecture="imagenet_resnet18_linear",
+                    examples_manifest=manifest_reference.as_posix(),
                     image_size=224, preprocessing="resize", threshold=choice[1],
                     similarity_threshold=choice[2], acceptance_rule=ACCEPTANCE_RULE, selected_C=strength,
                     selected_by="maximize_validation_tomato_recall_subject_to_each_negative_source_FAR_le_0.01",
@@ -367,19 +392,20 @@ def main():
                   weight=torch.tensor(classifier.coef_, dtype=torch.float32),
                   bias=torch.tensor(classifier.intercept_, dtype=torch.float32),
                   references=torch.tensor(refs, dtype=torch.float32))
-    temporary = args.output.with_suffix(".pt.tmp")
-    torch.save(packet, temporary)
-    temporary.replace(args.output)
     test = frame[test_mask].reset_index(drop=True)
-    scores = classifier.predict_proba(x[test_mask])[:,0]
+    probabilities = deployed_probabilities(classifier, x[test_mask])
+    scores = probabilities[:, 0]
     sim = similarities(x[test_mask], refs)
-    accepted = scores >= choice[1]
+    accepted = accepted_tomato(probabilities, quality[test_mask], choice[1])
     report = dict(validation=choice[3], test=metrics(test, accepted), metadata=metadata,
                   counts=frame.groupby(["source","split"]).size().to_dict())
     report["counts"] = {f"{a}/{b}":int(v) for (a,b),v in report["counts"].items()}
     (args.results/"evaluation.json").write_text(json.dumps(report,indent=2), encoding="utf-8")
     pd.DataFrame(dict(path=test.path, source=test.source, category=test.category, label=test.label,
-                      accepted=accepted, tomato_score=scores, similarity=sim)).to_csv(args.results/"test_predictions.csv",index=False)
+                       accepted=accepted, detail_ok=quality[test_mask],
+                       tomato_score=scores, similarity=sim)).to_csv(args.results/"test_predictions.csv",index=False)
+    with atomic_output(args.output) as temporary:
+        torch.save(packet, temporary)
     print("HELD_OUT_TEST",json.dumps(report["test"],ensure_ascii=False),flush=True)
     print("SAVED", args.output, flush=True)
 

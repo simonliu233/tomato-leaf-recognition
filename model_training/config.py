@@ -47,6 +47,7 @@ class Settings:
     segmented_probability: float = 0.0
     fine_tune_layers: int = 1
     backbone_lr_factor: float = 0.1
+    eval_workers: int = 0
 
 
 # Fixed before testing; these are intentional stress tests, not random test augmentation.

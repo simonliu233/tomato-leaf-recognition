@@ -6,12 +6,14 @@ import io
 import json
 from pathlib import Path
 import socket
+from time import perf_counter
 import traceback
 from urllib.parse import urlsplit
 
 import torch
 from PIL import Image
 
+from project_paths import installed_demo
 from web_visualization.inference import MAX_BYTES, Predictor, decode_image
 
 STATIC = Path(__file__).parent / "static"
@@ -71,7 +73,10 @@ class Handler(BaseHTTPRequestHandler):
                 sample_id = path.removeprefix("/samples/").removesuffix(".jpg")
                 if not sample_id.isdecimal():
                     raise ValueError("Invalid sample id")
-                sample = self.server.predictor.examples[int(sample_id)]
+                predictor = self.server.predictor
+                with predictor.lock:
+                    predictor.status()
+                    sample = predictor.examples[int(sample_id)]
                 with Image.open(sample["path"]) as image:
                     output = io.BytesIO()
                     image.convert("RGB").save(output, "JPEG", quality=95)
@@ -101,11 +106,19 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(429, dict(message="模型正在處理另一張圖片，請稍後再試。"))
             return
         try:
+            started = perf_counter()
             data = self.rfile.read(length)
             if len(data) != length:
                 raise ValueError("圖片上傳不完整，請重新上傳。")
+            received = perf_counter()
             image = decode_image(data)
-            self.reply(200, predictor.predict(image))
+            decoded = perf_counter()
+            result = predictor.predict(image)
+            finished = perf_counter()
+            result["timing_ms"].update(upload=round((received - started) * 1000, 2),
+                                       decode=round((decoded - received) * 1000, 2),
+                                       request=round((finished - started) * 1000, 2))
+            self.reply(200, result)
         except ValueError as error:
             self.reply(400, dict(message=str(error)))
         except (TimeoutError, socket.timeout):
@@ -123,13 +136,27 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--checkpoint", type=Path,
                         help="Pin a trusted local checkpoint; default: automatically reload the newest release in weights/")
+    parser.add_argument("--guard-checkpoint", type=Path)
+    parser.add_argument("--examples-manifest", type=Path)
+    parser.add_argument("--release", action="store_true", help="Use the installed demo release")
     parser.add_argument("--device", choices=["cpu", "cuda", "auto"], default="cpu")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA is unavailable in this Python environment. Use --device cpu or --device auto.")
     device = "cuda" if args.device == "auto" and torch.cuda.is_available() else "cpu" if args.device == "auto" else args.device
+    if args.release:
+        if args.checkpoint or args.guard_checkpoint or args.examples_manifest:
+            parser.error("--release supplies its own checkpoints and examples manifest")
+        release = installed_demo()
+        if release is None:
+            parser.error("No demo release is installed. See README.md for the asset installation command.")
+        args.checkpoint = release / "model_full.pt"
+        args.guard_checkpoint = release / "input_guard.pt"
+        args.examples_manifest = release / "samples.csv"
     torch.set_num_threads(2)
-    predictor = Predictor(args.checkpoint, device)
+    predictor = Predictor(args.checkpoint, device, args.guard_checkpoint, args.examples_manifest)
     server = DemoServer(("127.0.0.1", args.port), predictor)
     print(f"Tomato Leaf Lab: http://127.0.0.1:{args.port}", flush=True)
     print(f"Checkpoint: {predictor.path}\n{predictor.status()['message']}\nPress Ctrl+C to stop.", flush=True)

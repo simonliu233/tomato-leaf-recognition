@@ -3,8 +3,8 @@
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
+import math
 import random
-from dataclasses import replace
 from time import perf_counter
 
 import numpy as np
@@ -13,7 +13,7 @@ from sklearn.metrics import accuracy_score, classification_report, confusion_mat
 from sklearn.metrics import precision_recall_fscore_support
 from torch import nn
 
-from data_processing.data import make_loader
+from data_processing.data import make_evaluation_loader, make_loader, perturb
 from model_training.models import build_model, make_optimizer, set_training_stage
 from model_training.selection import selection_score, validation_key
 
@@ -168,15 +168,54 @@ def train_model(frame, names, representation, model_name, augmentation, hp, sett
                                 parameters=sum(p.numel() for p in model.parameters()))
 
 
-def evaluate(model, frame, names, representation, settings, hp, seed, device,
-             condition=("clean", 0)):
-    # Short stress-test passes avoid repeatedly spawning Windows worker processes.
-    loader = make_loader(frame, representation, replace(settings, workers=0), hp, seed, condition=condition)
+def evaluate_conditions(model, frame, names, representation, settings, hp, device, conditions):
+    """Decode each image once, then evaluate all fixed conditions on that batch."""
+    if frame.empty or not conditions:
+        raise ValueError("Evaluation needs images and at least one condition.")
+    loader = make_evaluation_loader(frame, representation, settings, hp)
+    transform = loader.dataset.transform
     model.eval()
     amp = settings.amp and device.type == "cuda"
-    loss, y, predictions = run_epoch(model, loader, device, amp, nn.CrossEntropyLoss())
-    diagnostics, _ = recall_diagnostics(y, predictions, names)
-    return dict(loss=loss, **metric_values(y, predictions, len(names)), **diagnostics), y, predictions
+    criterion = nn.CrossEntropyLoss()
+    losses = [0.0 for _ in conditions]
+    predictions = [[] for _ in conditions]
+    targets = []
+    timing = dict(read_wait_seconds=0.0, transform_seconds=0.0, model_seconds=0.0)
+    with torch.inference_mode():
+        batch_finished = perf_counter()
+        for originals, labels in loader:
+            timing["read_wait_seconds"] += perf_counter() - batch_finished
+            targets.append(labels.numpy())
+            model_labels = labels.to(device)
+            for index, condition in enumerate(conditions):
+                started = perf_counter()
+                images = torch.stack([transform(perturb(image, condition)) for image in originals])
+                timing["transform_seconds"] += perf_counter() - started
+                started = perf_counter()
+                with torch.autocast(device_type=device.type, enabled=amp):
+                    logits = model(images.to(device))
+                    loss = criterion(logits, model_labels).item()
+                if not math.isfinite(loss):
+                    raise FloatingPointError("Non-finite evaluation loss.")
+                losses[index] += loss * len(labels)
+                predictions[index].append(logits.argmax(1).cpu().numpy())
+                timing["model_seconds"] += perf_counter() - started
+            batch_finished = perf_counter()
+    y = np.concatenate(targets)
+    results = []
+    for total_loss, batches in zip(losses, predictions):
+        pred = np.concatenate(batches)
+        diagnostics, _ = recall_diagnostics(y, pred, names)
+        results.append((dict(loss=total_loss / len(y), **metric_values(y, pred, len(names)),
+                             **diagnostics), y, pred))
+    return results, timing
+
+
+def evaluate(model, frame, names, representation, settings, hp, seed, device,
+             condition=("clean", 0)):
+    results, _ = evaluate_conditions(model, frame, names, representation, settings, hp, device,
+                                    (condition,))
+    return results[0]
 
 
 def detailed_results(y, predictions, names):

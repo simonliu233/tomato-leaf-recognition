@@ -1,6 +1,5 @@
 """Read existing checkpoints and reuse their exact preprocessing and class order."""
 
-import csv
 from datetime import datetime, timezone
 import io
 import math
@@ -10,12 +9,13 @@ from time import perf_counter
 import warnings
 
 import torch
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 
-from data_processing.preprocessing import inference_transform
+from data_processing.preprocessing import canonical_image, inference_transform, valid_image_size
+from demo_samples import EXAMPLE_CLASSES, select_samples
 from model_training.input_guard import InputGuard
 from model_training.models import build_model
-from project_paths import GUARD_RESULTS_DIR, WEIGHTS_DIR, resolve_image_path
+from project_paths import GUARD_RESULTS_DIR, ROOT, WEIGHTS_DIR, installed_demo
 
 MAX_BYTES = 10 * 1024 * 1024
 MAX_PIXELS = 24_000_000
@@ -52,15 +52,13 @@ def decode_image(data):
                 if getattr(image, "n_frames", 1) != 1:
                     raise ValueError("請使用靜態 JPG、PNG 或 WebP 圖片。")
                 image.load()
-                corrected = ImageOps.exif_transpose(image).convert("RGBA")
-                background = Image.new("RGBA", corrected.size, "white")
-                return Image.alpha_composite(background, corrected).convert("RGB")
+                return canonical_image(image)
     except (UnidentifiedImageError, OSError, SyntaxError,
             Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
         raise ValueError("無法讀取圖片，請使用完整有效的 JPG、PNG 或 WebP 檔案。") from error
 
 
-def default_checkpoint():
+def default_checkpoint(demo_release=None):
     candidates = []
     for name in ("trained_model.pt", "model_optimized.pt", "model_full.pt"):
         path = WEIGHTS_DIR / name
@@ -70,15 +68,21 @@ def default_checkpoint():
         except FileNotFoundError:
             continue  # A concurrent atomic replacement will be noticed next time.
     # Do not include newer smoke-test or archived checkpoints in model discovery.
-    return max(candidates)[2] if candidates else WEIGHTS_DIR / "model_full.pt"
+    if candidates:
+        return max(candidates)[2]
+    return (demo_release or WEIGHTS_DIR) / "model_full.pt"
 
 
 class Predictor:
-    def __init__(self, checkpoint=None, device="cpu", guard_path=None):
+    def __init__(self, checkpoint=None, device="cpu", guard_path=None, examples_manifest=None):
         self.automatic = checkpoint is None
-        self.path = Path(checkpoint).resolve() if checkpoint else default_checkpoint()
+        self.demo_release = installed_demo()
+        self.path = Path(checkpoint).resolve() if checkpoint else default_checkpoint(self.demo_release)
         self.device = torch.device(device)
-        self.guard = InputGuard(guard_path or WEIGHTS_DIR / "input_guard.pt", device=device)
+        self.guard_path = Path(guard_path).resolve() if guard_path is not None else None
+        self.guard = InputGuard(self.default_guard_path(), device=device)
+        self.examples_manifest = Path(examples_manifest).resolve() if examples_manifest else None
+        self.examples_stamp = None
         self.lock = threading.RLock()
         self.loaded_stamp = None
         self.model = None
@@ -87,9 +91,21 @@ class Predictor:
         self.examples = []
         self.refresh()
 
+    def default_guard_path(self):
+        if self.guard_path is not None:
+            return self.guard_path
+        local = WEIGHTS_DIR / "input_guard.pt"
+        if local.is_file() or self.demo_release is None:
+            return local
+        return self.demo_release / local.name
+
     def refresh(self):
+        if isinstance(self.guard, InputGuard):
+            path = self.default_guard_path()
+            if path != self.guard.path:
+                self.guard = InputGuard(path, device=self.device)
         if self.automatic:
-            self.path = default_checkpoint()
+            self.path = default_checkpoint(self.demo_release)
         try:
             stat = self.path.stat()
             stamp = (str(self.path), stat.st_mtime_ns, stat.st_size)
@@ -99,6 +115,7 @@ class Predictor:
             return
         self.loaded_stamp = stamp
         self.model, self.metadata, self.examples = None, {}, []
+        self.examples_stamp = None
         try:
             self.load()
             self.error = ""
@@ -119,7 +136,7 @@ class Predictor:
                 or len(set(names)) != len(names)):
             raise ValueError("Invalid class order")
         size = meta["image_size"]
-        if type(size) is not int or not 56 <= size <= 1024 or size % 28:
+        if not valid_image_size(size):
             raise ValueError("Invalid image size")
         if meta["representation"] not in {"color", "grayscale"}:
             raise ValueError("Unsupported image representation")
@@ -136,24 +153,38 @@ class Predictor:
                                              meta.get("preprocessing", "resize"))
         self.model = model.to(self.device).eval()
         self.metadata = meta
-        self.examples = self.find_examples()
+        self.refresh_examples()
 
-    def find_examples(self):
-        # Fixed first held-out sample per requested class; never selected by prediction.
-        manifest = GUARD_RESULTS_DIR / "manifest.csv"
-        wanted = ["Tomato___healthy", "Tomato___Early_blight", "Tomato___Bacterial_spot"]
-        found = {}
-        if manifest.is_file():
-            with manifest.open(encoding="utf-8-sig", newline="") as stream:
-                for row in csv.DictReader(stream):
-                    name = row["category"]
-                    if (row["split"] == "test" and row["variant"] == "clean"
-                            and name in wanted and name in self.metadata["classes"] and name not in found):
-                        try:
-                            found[name] = resolve_image_path(row["path"])
-                        except FileNotFoundError:
-                            continue
-        return [dict(path=found[name], **label_info(name)) for name in wanted if name in found]
+    def refresh_examples(self):
+        if self.model is None:
+            return
+        manifest = self.examples_manifest
+        if manifest is None:
+            guard_meta = getattr(self.guard, "metadata", None)
+            recorded = guard_meta.get("examples_manifest") if isinstance(guard_meta, dict) else None
+            candidates = []
+            if isinstance(recorded, str) and recorded:
+                candidates.append(ROOT / recorded)
+            if self.demo_release is not None:
+                candidates.append(self.demo_release / "samples.csv")
+            candidates.append(GUARD_RESULTS_DIR / "manifest.csv")
+            manifest = next((path for path in candidates if path.is_file()), candidates[-1])
+        try:
+            stat = manifest.stat()
+            stamp = (manifest, stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            stamp = (manifest, None, None)
+        if stamp == self.examples_stamp:
+            return
+        self.examples_stamp = stamp
+        self.examples = []
+        if stamp[1] is not None:
+            wanted = [name for name in EXAMPLE_CLASSES if name in self.metadata["classes"]]
+            try:
+                self.examples = [dict(path=row["path"], **label_info(row["category"]))
+                                 for row in select_samples(manifest, wanted)]
+            except (OSError, ValueError) as error:
+                print(f"Demo examples unavailable: {error}", flush=True)
 
     def status(self):
         with self.lock:
@@ -162,6 +193,7 @@ class Predictor:
 
     def _status(self):
         guard_status = self.guard.status()
+        self.refresh_examples()
         meta = self.metadata
         def metric(name):
             value = meta.get(name)
@@ -194,9 +226,13 @@ class Predictor:
         status = self._status()
         if not status["ready"]:
             raise RuntimeError(self.error or "輸入檢查模型尚未就緒。")
+        guard_started = perf_counter()
         gate = self.guard.check(image)
-        base = dict(guard=gate, model=status["model"],
-                    image=dict(width=image.width, height=image.height))
+        guarded = perf_counter()
+        timing = dict(prepare=round((guard_started - started) * 1000, 2),
+                      guard=round((guarded - guard_started) * 1000, 2))
+        base = dict(guard=gate, model=status["model"], timing_ms=timing,
+                     image=dict(width=image.width, height=image.height))
         if not gate["accepted"]:
             message = ("圖片缺少可辨識的細節，請換一張清晰的葉片照片。" if gate["reason"] == "no_detail"
                        else "這張圖片未通過番茄葉片檢查。請讓單片番茄葉片佔據畫面主要部分，再試一次。")
@@ -210,5 +246,7 @@ class Predictor:
         predictions = sorted([dict(**label_info(name), score=score)
                               for name, score in zip(self.metadata["classes"], probabilities)],
                              key=lambda row: row["score"], reverse=True)
+        finished = perf_counter()
+        timing["classifier"] = round((finished - guarded) * 1000, 2)
         return dict(status="ok", predictions=predictions,
-                    elapsed_ms=round((perf_counter() - started) * 1000), **base)
+                    elapsed_ms=round((finished - started) * 1000), **base)

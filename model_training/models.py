@@ -5,7 +5,7 @@ from torch import nn
 from torchvision.models import ResNet18_Weights, resnet18
 from pathlib import Path
 
-from project_paths import WEIGHTS_DIR
+from project_paths import WEIGHTS_DIR, installed_demo
 
 
 class SimpleCNN(nn.Module):
@@ -60,6 +60,9 @@ def build_model(name, classes, dropout=0.3, pretrained=True, image_size=224):
     # The shipped guard contains the same fixed ImageNet feature extractor.
     # Reuse it offline when the original torchvision cache is unavailable.
     guard_path = WEIGHTS_DIR / "input_guard.pt"
+    demo = installed_demo() if pretrained and not guard_path.is_file() else None
+    if demo is not None:
+        guard_path = demo / guard_path.name
     cached = Path(torch.hub.get_dir()) / "checkpoints" / "resnet18-f37072fd.pth"
     if pretrained and not cached.is_file() and guard_path.is_file():
         from model_training.input_guard import validate_guard

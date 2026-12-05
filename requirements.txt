@@ -1,5 +1,4 @@
-# Install CUDA-enabled torch/torchvision together using the official PyTorch selector.
-# The current local GPU environment has torch 2.14.1+cu130 / torchvision 0.29.1+cu130.
+# Use install_dependencies.py to install matching CPU or CUDA PyTorch builds.
 torch>=2.7
 torchvision>=0.22
 numpy>=1.26

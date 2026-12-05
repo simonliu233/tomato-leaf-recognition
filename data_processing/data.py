@@ -1,5 +1,6 @@
 """Paired color/grayscale data and reproducible, class-stratified leaf splits."""
 
+import hashlib
 import io
 import json
 import random
@@ -8,15 +9,25 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms as T
 
-from data_processing.preprocessing import MEAN, STD, ResizeWithPadding
+from data_processing.preprocessing import MEAN, STD, ResizeWithPadding, canonical_image
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+SPLIT_FIELDS = ("image_id", "leaf_id", "class", "split")
+
+
+def split_fingerprint(frame):
+    """Identify the exact image and physical-leaf split independently of paths."""
+    manifest = frame.loc[:, list(SPLIT_FIELDS)].sort_values("image_id")
+    if manifest.isna().any().any() or manifest.image_id.duplicated().any():
+        raise ValueError("Split manifest contains missing fields or duplicate image IDs.")
+    text = manifest.to_csv(index=False, lineterminator="\n")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def image_key(path):
@@ -164,13 +175,36 @@ class LeafDataset(Dataset):
         if self.segmented_probability and random.random() < self.segmented_probability:
             path = self.segmented_paths[index]
         try:
-            with Image.open(path) as source:
-                # Read the actual grayscale folder; three equal channels preserve the backbone.
-                image = ImageOps.exif_transpose(source).convert("RGB")
-            image = perturb(image, self.condition)
-            return self.transform(image), int(self.labels[index])
+            return self.transform(perturb(self.open_image(path), self.condition)), int(self.labels[index])
         except (OSError, ValueError) as error:
-            raise RuntimeError(f"Cannot decode/transform image: {path}") from error
+            raise RuntimeError(f"Cannot transform image: {path}") from error
+
+    @staticmethod
+    def open_image(path):
+        try:
+            with Image.open(path) as source:
+                # Grayscale evaluation uses the actual source rendition.
+                return canonical_image(source)
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"Cannot decode image: {path}") from error
+
+
+class EvaluationImages(LeafDataset):
+    """Keep a batch of decoded images available to every evaluation condition."""
+
+    def __getitem__(self, index):
+        return self.open_image(self.paths[index]), int(self.labels[index])
+
+
+def collate_evaluation_images(rows):
+    images, labels = zip(*rows)
+    return images, torch.tensor(labels, dtype=torch.long)
+
+
+def make_evaluation_loader(frame, representation, settings, hp):
+    dataset = EvaluationImages(frame, representation, settings.image_size, settings=settings)
+    return DataLoader(dataset, batch_size=hp.batch_size, num_workers=settings.eval_workers,
+                      collate_fn=collate_evaluation_images)
 
 
 def attach_segmented(frame, root, require_all=True):

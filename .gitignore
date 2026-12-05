@@ -1,0 +1,10 @@
+/.venv/
+/data/
+/weights/
+/results/
+/dist/
+/assets/demo/
+/.review-*/
+__pycache__/
+*.py[cod]
+.pytest_cache/

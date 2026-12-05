@@ -58,6 +58,7 @@ def torch_backend(cuda):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu", action="store_true", help="Install CPU PyTorch explicitly")
+    parser.add_argument("--constraints", type=Path, help="Pin dependencies to a tested environment")
     args = parser.parse_args()
 
     cuda = None if args.cpu else detect_cuda()
@@ -75,12 +76,12 @@ def main():
         "cu128": ("2.11.0", "0.26.0"),
     }.get(backend, ("2.14.1", "0.29.1"))
     suffix = "" if sys.platform == "darwin" else f"+{backend}"
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt"),
-         "--extra-index-url", f"{PYTORCH_INDEX}/{backend}",
-         f"torch=={torch_version}{suffix}", f"torchvision=={vision_version}{suffix}"],
-        check=True,
-    )
+    command = [sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt"),
+               "--extra-index-url", f"{PYTORCH_INDEX}/{backend}",
+               f"torch=={torch_version}{suffix}", f"torchvision=={vision_version}{suffix}"]
+    if args.constraints is not None:
+        command += ["--constraint", str(args.constraints.resolve())]
+    subprocess.run(command, check=True)
 
     device = "cpu" if backend == "cpu" else "cuda"
     subprocess.run(

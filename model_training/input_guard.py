@@ -55,6 +55,11 @@ def quality_reason(image):
     return None
 
 
+def accepted_tomato(probabilities, detail_ok, threshold):
+    """Use the deployment decision for either one image or a batch."""
+    return (probabilities[..., 0] >= threshold) & (probabilities.argmax(-1) == 0) & detail_ok
+
+
 class InputGuard:
     def __init__(self, checkpoint=DEFAULT_GUARD, device="cpu"):
         self.path = Path(checkpoint)
@@ -68,14 +73,16 @@ class InputGuard:
 
     def status(self):
         with self.lock:
-            if not self.path.is_file():
-                self.model = None
-                self.loaded_stamp = None
-                self.error = "缺少輸入檢查模型，請先執行 train_input_guard.py。"
+            try:
+                stat = self.path.stat()
+            except FileNotFoundError:
+                self.model, self.metadata, self.loaded_stamp = None, {}, None
+                self.error = "缺少輸入檢查模型，請安裝示範套件或訓練輸入檢查模型。"
             else:
-                stamp = (self.path.stat().st_mtime_ns, self.path.stat().st_size)
+                stamp = (stat.st_mtime_ns, stat.st_size)
                 if stamp != self.loaded_stamp:
-                    self.model = None
+                    self.model, self.metadata = None, {}
+                    self.loaded_stamp = stamp
                     try:
                         packet = torch.load(self.path, map_location="cpu", weights_only=True)
                         metadata = validate_guard(packet)
@@ -88,7 +95,6 @@ class InputGuard:
                         self.bias = packet["bias"].float().to(self.device)
                         self.references = F.normalize(packet["references"].float().to(self.device), dim=1)
                         self.metadata = metadata
-                        self.loaded_stamp = stamp
                         self.error = ""
                     except Exception as error:
                         self.model = None
@@ -115,7 +121,7 @@ class InputGuard:
                     raise RuntimeError("輸入檢查模型輸出無效，已停止辨識。")
                 score, distance = float(probabilities[0]), float(similarity)
             # Similarity is diagnostic only; field photos need not match training backgrounds.
-            accepted = int(probabilities.argmax()) == 0 and score >= self.metadata["threshold"]
+            accepted = bool(accepted_tomato(probabilities, True, self.metadata["threshold"]))
             return dict(accepted=accepted, reason="passed" if accepted else "out_of_scope",
                         tomato_score=score, similarity=distance)
 

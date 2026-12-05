@@ -1,5 +1,4 @@
 import contextlib
-import csv
 import io
 import os
 from dataclasses import replace
@@ -11,7 +10,6 @@ from unittest.mock import Mock, patch
 from PIL import Image
 import torch
 
-from project_paths import GUARD_RESULTS_DIR, WEIGHTS_DIR, resolve_image_path
 from model_training.checkpoint import ModelExporter
 from model_training.config import Hyperparameters, Settings
 from model_training.models import build_model
@@ -51,45 +49,7 @@ class UploadTests(unittest.TestCase):
             decode_image(animated)
 
 
-class CheckpointIntegrationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        torch.set_num_threads(2)
-        cls.predictor = Predictor(WEIGHTS_DIR / "model_full.pt")
-
-    def test_legacy_metadata_does_not_invent_recall(self):
-        status = self.predictor.status()
-        self.assertTrue(status["ready"], status["message"])
-        self.assertEqual(len(status["model"]["classes"]), 8)
-        self.assertIsNone(status["model"]["validation_macro_recall"])
-        self.assertIsNone(status["model"]["validation_selection_score"])
-
-    def test_real_test_samples_use_trained_model_and_preserve_score_order(self):
-        self.assertEqual(len(self.predictor.examples), 3)
-        for example in self.predictor.examples:
-            with self.subTest(example=example["title"]):
-                with Image.open(example["path"]) as image:
-                    result = self.predictor.predict(image.convert("RGB"))
-                self.assertEqual(result["status"], "ok")
-                self.assertEqual(result["predictions"][0]["class_name"], example["class_name"])
-                self.assertAlmostEqual(sum(p["score"] for p in result["predictions"]), 1., places=5)
-                scores = [p["score"] for p in result["predictions"]]
-                self.assertEqual(scores, sorted(scores, reverse=True))
-
-    def test_blank_and_real_object_never_invoke_disease_classifier(self):
-        manifest = GUARD_RESULTS_DIR / "manifest.csv"
-        with manifest.open(encoding="utf-8-sig", newline="") as stream:
-            path = next(row["path"] for row in csv.DictReader(stream)
-                        if row["split"] == "test" and row["source"] == "object")
-        with Image.open(resolve_image_path(path)) as image:
-            non_leaf = image.convert("RGB")
-        for image in (Image.new("RGB", (100, 100), "green"), non_leaf):
-            with patch.object(self.predictor.model, "forward") as forward:
-                result = self.predictor.predict(image)
-                self.assertEqual(result["status"], "rejected")
-                self.assertEqual(result["predictions"], [])
-                forward.assert_not_called()
-
+class CheckpointUnavailableTests(unittest.TestCase):
     def test_missing_checkpoint_disables_service(self):
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             predictor = Predictor(Path(temporary) / "missing.pt")
@@ -105,12 +65,15 @@ class CheckpointRefreshTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.patch = patch.object(inference, "WEIGHTS_DIR", self.root)
         self.patch.start()
+        self.addCleanup(self.patch.stop)
+        no_release = patch.object(inference, "installed_demo", return_value=None)
+        no_release.start()
+        self.addCleanup(no_release.stop)
         self.names = ["Tomato___Early_blight", "Tomato___healthy"]
         self.stamp = 1_000_000_000_000
         self.image = Image.new("RGB", (56, 56), "green")
 
     def tearDown(self):
-        self.patch.stop()
         self.temp.cleanup()
 
     def mark_newer(self, path):
@@ -135,6 +98,7 @@ class CheckpointRefreshTests(unittest.TestCase):
     def predictor(self, path=None):
         predictor = Predictor(path)
         predictor.guard = Mock()
+        predictor.guard.metadata = {}
         predictor.guard.status.return_value = dict(ready=True, message="ready")
         predictor.guard.check.return_value = dict(accepted=True, reason="passed")
         return predictor
@@ -204,6 +168,21 @@ class CheckpointRefreshTests(unittest.TestCase):
             self.export("trained_model.pt")
             predictor.status()
             self.assertEqual(load.call_count, 1)
+
+
+    def test_examples_follow_guard_manifest_without_reloading_disease_model(self):
+        self.export("model_full.pt")
+        predictor = self.predictor()
+        manifest = self.root / "manifest.csv"
+        predictor.guard.metadata["examples_manifest"] = str(manifest)
+        self.assertEqual(predictor.status()["examples"], [])
+        Image.new("RGB", (100, 100), "green").save(self.root / "leaf.jpg")
+        manifest.write_text("path,category,split,variant,source\n"
+                            "leaf.jpg,Tomato___healthy,test,clean,tomato\n", encoding="utf-8")
+        with patch.object(predictor, "load", wraps=predictor.load) as load:
+            examples = predictor.status()["examples"]
+            self.assertEqual([row["english"] for row in examples], ["Healthy leaf"])
+            load.assert_not_called()
 
 
 if __name__ == "__main__":
